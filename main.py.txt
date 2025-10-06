@@ -1,0 +1,93 @@
+import discord
+from discord.ext import commands, tasks
+import json, requests, os
+
+# ---------- НАСТРОЙКИ ----------
+PLATFORM = "steam"  # Или psn, xbox, kakao
+CHANNEL_ID = 1424868584185659444  # Замени с ID на канала ти в Discord
+
+DISCORD_TOKEN = os.environ['DISCORD_TOKEN']
+PUBG_API_KEY = os.environ['PUBG_API_KEY']
+# -------------------------------
+
+bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+
+# Зареждане на свързани акаунти
+if os.path.exists("linked_users.json"):
+    with open("linked_users.json", "r") as f:
+        linked_users = json.load(f)
+else:
+    linked_users = {}
+
+last_matches = {}
+
+# ---------- КОМАНДА: Свържи PUBG акаунт ----------
+@bot.command()
+async def linkpubg(ctx, pubg_name):
+    linked_users[str(ctx.author.id)] = pubg_name
+    with open("linked_users.json", "w") as f:
+        json.dump(linked_users, f)
+    await ctx.send(f"✅ {ctx.author.mention}, свързан си с PUBG акаунт: **{pubg_name}**")
+
+# ---------- КОМАНДА: Откачи PUBG акаунт ----------
+@bot.command()
+async def unlinkpubg(ctx):
+    if str(ctx.author.id) in linked_users:
+        del linked_users[str(ctx.author.id)]
+        with open("linked_users.json", "w") as f:
+            json.dump(linked_users, f)
+        await ctx.send(f"❌ {ctx.author.mention}, PUBG акаунтът ти е откачен.")
+    else:
+        await ctx.send("❌ Нямаш свързан PUBG акаунт.")
+
+# ---------- Проверка на всички играчи ----------
+@tasks.loop(minutes=5)
+async def check_all_players():
+    headers = {"Authorization": f"Bearer {PUBG_API_KEY}", "Accept": "application/vnd.api+json"}
+    channel = bot.get_channel(CHANNEL_ID)
+
+    for discord_id, pubg_name in linked_users.items():
+        try:
+            player_data = requests.get(
+                f"https://api.pubg.com/shards/{PLATFORM}/players?filter[playerNames]={pubg_name}", headers=headers
+            ).json()
+
+            match_id = player_data['data'][0]['relationships']['matches']['data'][0]['id']
+
+            if last_matches.get(pubg_name) != match_id:
+                last_matches[pubg_name] = match_id
+                match_data = requests.get(
+                    f"https://api.pubg.com/shards/{PLATFORM}/matches/{match_id}", headers=headers
+                ).json()
+
+                stats = None
+                for p in match_data["included"]:
+                    if p["type"] == "participant" and p["attributes"]["stats"]["name"] == pubg_name:
+                        stats = p["attributes"]["stats"]
+                        break
+
+                if stats:
+                    map_name = match_data["data"]["attributes"]["mapName"].replace("_Main", "")
+                    embed = discord.Embed(
+                        title=f"🎮 Нова игра на {pubg_name}",
+                        color=discord.Color.gold()
+                    )
+                    embed.add_field(name="🏆 Място", value=stats["winPlace"])
+                    embed.add_field(name="💀 Убийства", value=stats["kills"])
+                    embed.add_field(name="🔥 Щети", value=f"{stats['damageDealt']:.1f}")
+                    embed.add_field(name="🕒 Време в играта", value=f"{stats['timeSurvived']//60} мин.")
+                    embed.add_field(name="🗺️ Мап", value=map_name)
+                    user = await bot.fetch_user(int(discord_id))
+                    embed.set_footer(text=f"Играч: {user.display_name}")
+                    await channel.send(embed=embed)
+
+        except Exception as e:
+            print(f"Грешка при {pubg_name}: {e}")
+
+# ---------- Стартиране на бота ----------
+@bot.event
+async def on_ready():
+    print(f"✅ Ботът {bot.user} е стартиран.")
+    check_all_players.start()
+
+bot.run(DISCORD_TOKEN)
